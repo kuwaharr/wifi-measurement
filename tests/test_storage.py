@@ -27,6 +27,65 @@ class StorageTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def assert_rejected_before_connection(self, column, path, value):
+        data = copy.deepcopy(self.measurement)
+        parent = data
+        parts = path.split(".")
+        for part in parts[:-1]:
+            parent = parent[part]
+        parent[parts[-1]] = value
+        record = s.prepare_measurement(self.measurement) | {column: value}
+        with patch.object(s.sqlite3, "connect") as connect:
+            with self.assertRaisesRegex(ValueError, path):
+                s.prepare_measurement(data)
+            with self.assertRaisesRegex(ValueError, path):
+                s.save_measurement(record, self.path)
+            connect.assert_not_called()
+        self.assertEqual(self.rows(), [])
+
+    def test_location_requires_normalized_whitespace(self):
+        for column, limit in (("location_name", 200), ("location_detail", 500)):
+            values = ["\t" + "名" * limit + "\t", "名" * (limit + 1), "bad\0name"]
+            for whitespace in (" ", "\t", "\n", "\u3000"):
+                values.extend((whitespace + "場所", "場所" + whitespace, whitespace + "場所" + whitespace))
+            for value in values:
+                with self.subTest(column=column, value=value):
+                    self.assert_rejected_before_connection(column, "location." + column, value)
+
+    def test_location_limits_and_internal_whitespace_preserved(self):
+        for name, detail in (("名" * 200, "詳" * 500), ("日本 語\n建物", "階\t内部\u3000空白\n詳細")):
+            data = copy.deepcopy(self.measurement)
+            data["location"].update(location_name=name, location_detail=detail)
+            record = s.prepare_measurement(data)
+            row_id = s.save_measurement(record, self.path)
+            row = next(row for row in self.rows() if row["id"] == row_id)
+            self.assertEqual(row["location_name"], name)
+            self.assertEqual(row["location_detail"], detail)
+
+    def test_real_integer_bind_range_and_existing_rejections(self):
+        for column, path, kind, low, high in s.FIELDS:
+            if kind != "REAL":
+                continue
+            values = [2**63, 2**63 + 1, 10**400, -(2**63) - 1, True, float("nan"), float("inf")]
+            if low is not None:
+                values.append(low - 1)
+            if high is not None:
+                values.append(high + 1)
+            for value in values:
+                with self.subTest(column=column, value=value):
+                    self.assert_rejected_before_connection(column, path, value)
+
+    def test_real_valid_numbers_and_binding_boundary(self):
+        for value in (0, 1.25, 2**63 - 1):
+            data = copy.deepcopy(self.measurement)
+            data["speedtest"]["ping"]["latency"] = value
+            record = s.prepare_measurement(data)
+            self.assertEqual(record["idle_latency"], value)
+            row_id = s.save_measurement(record, self.path)
+            row = next(row for row in self.rows() if row["id"] == row_id)
+            # REAL affinity may round an accepted int; this is separate from binding range.
+            self.assertEqual(row["idle_latency"], float(value))
+
     def execute(self, sql, parameters=()):
         connection = sqlite3.connect(self.path)
         try:

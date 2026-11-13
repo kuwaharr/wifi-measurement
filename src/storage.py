@@ -83,7 +83,9 @@ def _validate_record(record):
             if kind == "INTEGER":
                 valid = type(value) is int and -(2**63) <= value < 2**63
             elif kind == "REAL":
-                valid = type(value) in (int, float) and math.isfinite(value)
+                valid = (type(value) is int and -(2**63) <= value < 2**63) or (
+                    type(value) is float and math.isfinite(value)
+                )
             else:
                 valid = isinstance(value, str)
             if not valid or (low is not None and value < low) or (high is not None and value > high):
@@ -100,7 +102,9 @@ def _validate_record(record):
                 raise ValueError("expected inside or outside")
             if column in ("location_name", "location_detail"):
                 limit = 200 if column == "location_name" else 500
-                if not 1 <= len(value.strip()) <= limit or "\0" in value:
+                if value != value.strip():
+                    raise ValueError("leading or trailing whitespace is not allowed")
+                if not 1 <= len(value) <= limit or "\0" in value:
                     raise ValueError("invalid length or NUL")
             if column in ("server_name", "server_location") and not value.strip():
                 raise ValueError("nonblank text required")
