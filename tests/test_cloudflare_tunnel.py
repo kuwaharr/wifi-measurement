@@ -13,11 +13,48 @@ from scripts.cloudflare_tunnel import (
     extract_public_url,
     main,
     print_qr_code,
+    redact_diagnostic,
     run_tunnel,
 )
 
 
 class TunnelTests(unittest.TestCase):
+    def test_redaction_preserves_loopback_ports_timestamps_and_other_details(self):
+        detail = (
+            "12:00:00 token=session-secret https://Example.TRYCLOUDFLARE.COM/phone?token=session-secret "
+            "198.51.100.1:7844 [2001:db8::1]:7844 ::ffff:192.0.2.1 fe80::1%eth0 "
+            "127.0.0.1:8765 [::1]:8765 999.1.2.3"
+        )
+        self.assertEqual(
+            redact_diagnostic(detail, "session-secret"),
+            "12:00:00 token=[redacted token] [redacted public URL] "
+            "[redacted IP]:7844 [[redacted IP]]:7844 [redacted IP] [redacted IP] "
+            "127.0.0.1:8765 [::1]:8765 999.1.2.3",
+        )
+
+    def test_warning_after_ready_prints_redacted_details_and_early_warning_is_quiet(self):
+        process = Mock(stdout=io.StringIO())
+        process.poll.return_value = None
+        with (
+            patch("scripts.cloudflare_tunnel.subprocess.Popen", return_value=process),
+            patch("scripts.cloudflare_tunnel.queue.Queue") as queue_type,
+            patch("scripts.cloudflare_tunnel.print_qr_code"),
+            redirect_stderr(io.StringIO()) as errors,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            queue_type.return_value.get.side_effect = [
+                "ERR early warning",
+                "INF | https://quiet-otter.trycloudflare.com |",
+                "WRN retry https://quiet-otter.trycloudflare.com session-secret 198.51.100.1:7844",
+                KeyboardInterrupt,
+            ]
+            self.assertEqual(run_tunnel("session-secret"), 0)
+        self.assertEqual(
+            errors.getvalue(),
+            "cloudflared: WRN retry [redacted public URL] [redacted token] [redacted IP]:7844\n",
+        )
+        self.assertIn("https://quiet-otter.trycloudflare.com/phone-location?token=session-secret", output.getvalue())
+
     def test_stop_before_start_does_not_spawn(self):
         stop = threading.Event()
         stop.set()
@@ -233,11 +270,18 @@ class TunnelTests(unittest.TestCase):
             patch("sys.stderr", new_callable=io.StringIO) as errors,
             redirect_stdout(io.StringIO()),
         ):
-            lines = [f"ERR tunnel diagnostic {number:02d}" for number in range(22)]
+            lines = [
+                f"ERR tunnel diagnostic {number:02d} test-session https://test.trycloudflare.com 2001:db8::1"
+                for number in range(22)
+            ]
             queue_type.return_value.get.side_effect = [*lines, None]
             self.assertEqual(main(), 1)
         self.assertIn("stopped unexpectedly", errors.getvalue())
-        self.assertEqual(errors.getvalue().splitlines()[1:], ["Recent cloudflared output:", *lines[-20:]])
+        expected = [
+            f"ERR tunnel diagnostic {number:02d} [redacted token] [redacted public URL] [redacted IP]"
+            for number in range(2, 22)
+        ]
+        self.assertEqual(errors.getvalue().splitlines()[1:], ["Recent cloudflared output:", *expected])
 
 
 if __name__ == "__main__":

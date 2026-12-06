@@ -3,7 +3,6 @@
 import argparse
 import json
 import queue
-import re
 import secrets
 import sys
 import threading
@@ -12,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.cloudflare_tunnel import TunnelCleanupError, run_tunnel
+from scripts.cloudflare_tunnel import TunnelCleanupError, redact_diagnostic, run_tunnel
 from scripts.phone_location_probe import Handler
 from src.phone_location_server import BIND_FAILURE_MESSAGE, PhoneLocationServer, ReceiverShutdown
 from src.speedtest import run_speedtest
@@ -80,10 +79,10 @@ def main(argv=()):
     try:
         initialize_database(DEFAULT_DB_PATH)
     except KeyboardInterrupt as exc:
-        print(str(exc) or "Database preparation interrupted.", file=sys.stderr)
+        print(redact_diagnostic(exc) or "Database preparation interrupted.", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"Database preparation failed ({DEFAULT_DB_PATH}): {exc}", file=sys.stderr)
+        print(f"Database preparation failed ({DEFAULT_DB_PATH}): {redact_diagnostic(exc)}", file=sys.stderr)
         return 1
     inbox = LocationInbox()
     shutdown = ReceiverShutdown()
@@ -101,10 +100,7 @@ def main(argv=()):
     token = None
 
     def error_detail(error):
-        detail = str(error)
-        if token:
-            detail = detail.replace(token, "[redacted token]")
-        return re.sub(r"https://[^\s]*\.trycloudflare\.com[^\s]*", "[redacted public URL]", detail)
+        return redact_diagnostic(error, token)
 
     def tunnel_worker():
         try:

@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
+from scripts.cloudflare_tunnel import TunnelCleanupError
 from scripts.phone_location_probe import Handler, main, validate_location
 from src.phone_location_server import PhoneLocationServer
 
@@ -471,6 +472,55 @@ class MainLifecycleTests(unittest.TestCase):
             self.assertEqual(main(), 1)
         self.assertEqual(server.socket.fileno(), -1)
         self.assertFalse(any(worker.name in {"location-http", "location-tunnel"} for worker in threading.enumerate()))
+
+    def test_worker_failures_and_cleanup_report_redacted_single_lines(self):
+        detail = "connection failed\nsession-secret https://test.trycloudflare.com [2001:db8::1]:7844"
+        expected = "connection failed [redacted token] [redacted public URL] [[redacted IP]]:7844"
+        for label, failure in (
+            ("Receiver", RuntimeError(detail)),
+            ("Tunnel", RuntimeError(detail)),
+            ("Tunnel", TunnelCleanupError(detail)),
+        ):
+            with self.subTest(label=label, failure=type(failure)):
+                server = PhoneLocationServer(("127.0.0.1", 0), Handler)
+                receiver_failure = failure if label == "Receiver" else None
+                tunnel_failure = failure if label == "Tunnel" else None
+
+                def idle_tunnel(token, *, stop_event, cleanup_deadline):
+                    stop_event.wait(2)
+                    return 0
+
+                with (
+                    patch("scripts.phone_location_probe.secrets.token_urlsafe", return_value="session-secret"),
+                    patch("scripts.phone_location_probe.PhoneLocationServer", return_value=server),
+                    patch.object(server, "serve_forever", side_effect=receiver_failure)
+                    if receiver_failure
+                    else patch.object(server, "serve_forever", wraps=server.serve_forever),
+                    patch("scripts.phone_location_probe.run_tunnel", side_effect=tunnel_failure or idle_tunnel),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()) as errors,
+                ):
+                    self.assertEqual(main(), 1)
+                self.assertEqual(errors.getvalue(), f"{label} failed: {expected}\n")
+                self.assertEqual(server.socket.fileno(), -1)
+
+        server = PhoneLocationServer(("127.0.0.1", 0), Handler)
+        original_close = server.server_close
+
+        def broken_close():
+            original_close()
+            raise OSError(detail)
+
+        with (
+            patch("scripts.phone_location_probe.secrets.token_urlsafe", return_value="session-secret"),
+            patch("scripts.phone_location_probe.PhoneLocationServer", return_value=server),
+            patch("scripts.phone_location_probe.run_tunnel", return_value=0),
+            patch.object(server, "server_close", side_effect=broken_close),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            self.assertEqual(main(), 1)
+        self.assertEqual(errors.getvalue(), f"Cleanup failed: {expected}\n")
 
 
 if __name__ == "__main__":

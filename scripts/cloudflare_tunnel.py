@@ -1,6 +1,7 @@
 """Launch a temporary Cloudflare tunnel for the phone location probe."""
 
 import argparse
+import ipaddress
 import queue
 import re
 import subprocess
@@ -13,10 +14,37 @@ from urllib.parse import urlencode, urlsplit
 PUBLIC_URL_PATTERN = re.compile(r"https://[^\s|<>\x22\x27]+", re.IGNORECASE)
 QUICK_TUNNEL_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com", re.IGNORECASE)
 LOG_WARNING = re.compile(r"^\s*(?:\S+\s+)?(?:ERR|WRN|ERROR|WARN|WARNING)\b", re.IGNORECASE)
+DIAGNOSTIC_PUBLIC_URL = re.compile(
+    r"https://(?:[^\s/?#]+@)?(?:[a-z0-9-]+\.)*trycloudflare\.com"
+    r"(?![\w-]|\.[\w-])(?:[/:?#][^\s|<>\x22\x27]*)?",
+    re.IGNORECASE,
+)
+IP_CANDIDATE = re.compile(
+    r"(?<![\w:.])(?:(?=[a-f0-9.]*:[a-f0-9.]*:)[a-f0-9:.]*[a-f0-9:]"
+    r"(?:%[\w.~\-]+)?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![\w]|\.[0-9])",
+    re.IGNORECASE,
+)
 
 
 class TunnelCleanupError(RuntimeError):
     """The tunnel resources could not be fully released."""
+
+
+def redact_diagnostic(value, token=None):
+    """Render a single diagnostic line with sensitive connection details removed."""
+
+    def redact_ip(match):
+        candidate = match.group()
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            return candidate
+        return candidate if address.is_loopback else "[redacted IP]"
+
+    detail = DIAGNOSTIC_PUBLIC_URL.sub("[redacted public URL]", str(value))
+    if token:
+        detail = detail.replace(token, "[redacted token]")
+    return " ".join(IP_CANDIDATE.sub(redact_ip, detail).splitlines())
 
 
 def _public_origin(candidate):
@@ -103,7 +131,8 @@ def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
     except OSError as exc:
-        print(f"Could not start cloudflared. Check that it is installed and on PATH: {exc}", file=sys.stderr)
+        detail = redact_diagnostic(exc, token)
+        print(f"Could not start cloudflared. Check that it is installed and on PATH: {detail}", file=sys.stderr)
         return 1
 
     messages = queue.Queue()
@@ -144,16 +173,16 @@ def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
                 if on_ready is not None:
                     on_ready()
             elif public_url and LOG_WARNING.search(line):
-                print("cloudflared reported a warning or error.", file=sys.stderr, flush=True)
+                print(f"cloudflared: {redact_diagnostic(line, token)}", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         print("\nStopping the tunnel...", flush=True)
         return 0
     except (RuntimeError, subprocess.TimeoutExpired, UnicodeError) as exc:
-        print(str(exc), file=sys.stderr)
+        print(redact_diagnostic(exc, token), file=sys.stderr)
         if recent_logs:
             print("Recent cloudflared output:", file=sys.stderr)
             for line in recent_logs:
-                print(line, file=sys.stderr)
+                print(redact_diagnostic(line, token), file=sys.stderr)
         return 1
     finally:
         deadline = cleanup_deadline() if cleanup_deadline is not None else None

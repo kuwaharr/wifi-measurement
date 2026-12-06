@@ -13,9 +13,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from .cloudflare_tunnel import run_tunnel
+    from .cloudflare_tunnel import redact_diagnostic, run_tunnel
 else:
-    from cloudflare_tunnel import run_tunnel
+    from cloudflare_tunnel import redact_diagnostic, run_tunnel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -257,11 +257,11 @@ def main(argv=()):
     receiver = tunnel = None
     exit_code = 0
 
-    def run_worker(action):
+    def run_worker(label, action):
         try:
-            results.put((action(), None))
+            results.put((label, action(), None))
         except (Exception, KeyboardInterrupt) as exc:
-            results.put((1, exc))
+            results.put((label, 1, exc))
         finally:
             done.set()
 
@@ -273,10 +273,15 @@ def main(argv=()):
             "Required JSON: latitude, longitude, sent_at, location_type, location_name and location_detail.", flush=True
         )
         print("Ctrl+C stops both receiver and tunnel. Received data is printed without being saved.", flush=True)
-        receiver = threading.Thread(target=run_worker, args=(server.serve_forever,), name="location-http", daemon=True)
+        receiver = threading.Thread(
+            target=run_worker, args=("Receiver", server.serve_forever), name="location-http", daemon=True
+        )
         tunnel = threading.Thread(
             target=run_worker,
-            args=(lambda: run_tunnel(token, stop_event=shutdown.event, cleanup_deadline=lambda: shutdown.deadline),),
+            args=(
+                "Tunnel",
+                lambda: run_tunnel(token, stop_event=shutdown.event, cleanup_deadline=lambda: shutdown.deadline),
+            ),
             name="location-tunnel",
             daemon=True,
         )
@@ -291,12 +296,16 @@ def main(argv=()):
         exit_code = 1
     finally:
         for error in shutdown.finish(server, receiver, tunnel):
-            print(f"Cleanup failed: {error}", file=sys.stderr)
+            detail = redact_diagnostic(error, token) or "No details were provided."
+            print(f"Cleanup failed: {detail}", file=sys.stderr)
             exit_code = 1
         while not results.empty():
-            code, error = results.get_nowait()
+            label, code, error = results.get_nowait()
             if error is not None:
-                print(f"Receiver or tunnel failed ({type(error).__name__}).", file=sys.stderr)
+                detail = redact_diagnostic(error, token) or "No details were provided."
+                print(f"{label} failed: {detail}", file=sys.stderr)
+            elif code:
+                print(f"{label} failed: exit code {code}.", file=sys.stderr)
             if code:
                 exit_code = 1
         print("\nStopped listening." if exit_code == 0 else "\nReceiver ended with errors.", flush=True)
