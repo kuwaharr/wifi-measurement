@@ -19,7 +19,7 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.phone_location_server import PhoneLocationServer, ReceiverShutdown
+from src.phone_location_server import BIND_FAILURE_MESSAGE, PhoneLocationServer, ReceiverShutdown
 
 PAGE_PATH = Path(__file__).resolve().parents[1] / "web" / "phone-location.html"
 
@@ -248,8 +248,8 @@ def main(argv=()):
     token = secrets.token_urlsafe(24)
     try:
         server = PhoneLocationServer(("127.0.0.1", 8765), Handler)
-    except OSError as exc:
-        print(f"Could not start receiver on port 8765. Check whether it is already in use: {exc}", file=sys.stderr)
+    except OSError:
+        print(BIND_FAILURE_MESSAGE, file=sys.stderr)
         return 1
     shutdown = ReceiverShutdown()
     results = queue.Queue()

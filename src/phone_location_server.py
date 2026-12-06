@@ -8,6 +8,7 @@ import time
 from http.server import ThreadingHTTPServer
 
 CLEANUP_TIMEOUT = 20
+BIND_FAILURE_MESSAGE = "Port 8765 is in use or has not yet been released, so wait a moment and try again."
 
 
 def join_worker(worker, deadline):

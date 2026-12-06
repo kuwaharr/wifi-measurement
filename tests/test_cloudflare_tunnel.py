@@ -221,7 +221,7 @@ class TunnelTests(unittest.TestCase):
         process.wait.assert_called_once_with(timeout=5)
         self.assertTrue(process.stdout.closed)
 
-    def test_tunnel_exit_reports_failure(self):
+    def test_tunnel_exit_reports_failure_with_last_twenty_log_lines(self):
         process = Mock()
         process.stdout = io.StringIO()
         process.poll.return_value = 1
@@ -233,9 +233,11 @@ class TunnelTests(unittest.TestCase):
             patch("sys.stderr", new_callable=io.StringIO) as errors,
             redirect_stdout(io.StringIO()),
         ):
-            queue_type.return_value.get.return_value = None
+            lines = [f"ERR tunnel diagnostic {number:02d}" for number in range(22)]
+            queue_type.return_value.get.side_effect = [*lines, None]
             self.assertEqual(main(), 1)
         self.assertIn("stopped unexpectedly", errors.getvalue())
+        self.assertEqual(errors.getvalue().splitlines()[1:], ["Recent cloudflared output:", *lines[-20:]])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from urllib.parse import urlencode, urlsplit
 
 PUBLIC_URL_PATTERN = re.compile(r"https://[^\s|<>\x22\x27]+", re.IGNORECASE)
@@ -107,6 +108,7 @@ def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
 
     messages = queue.Queue()
     reader = threading.Thread(target=_read_output, args=(process.stdout, messages), daemon=True)
+    recent_logs = deque(maxlen=20)
     public_url = None
     deadline = time.monotonic() + 60
     try:
@@ -124,6 +126,7 @@ def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
                 code = process.poll()
                 detail = f"exit code {code}" if code is not None else "output stream closed"
                 raise RuntimeError(f"cloudflared stopped unexpectedly ({detail}).")
+            recent_logs.append(line)
             found_url = extract_public_url(line)
             if found_url and public_url is None:
                 public_url = found_url
@@ -147,6 +150,10 @@ def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
         return 0
     except (RuntimeError, subprocess.TimeoutExpired, UnicodeError) as exc:
         print(str(exc), file=sys.stderr)
+        if recent_logs:
+            print("Recent cloudflared output:", file=sys.stderr)
+            for line in recent_logs:
+                print(line, file=sys.stderr)
         return 1
     finally:
         deadline = cleanup_deadline() if cleanup_deadline is not None else None

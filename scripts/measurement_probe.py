@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.cloudflare_tunnel import TunnelCleanupError, run_tunnel
 from scripts.phone_location_probe import Handler
-from src.phone_location_server import PhoneLocationServer, ReceiverShutdown
+from src.phone_location_server import BIND_FAILURE_MESSAGE, PhoneLocationServer, ReceiverShutdown
 from src.speedtest import run_speedtest
 from src.storage import (
     DEFAULT_DB_PATH,
@@ -147,7 +147,11 @@ def main(argv=()):
 
     try:
         token = secrets.token_urlsafe(24)
-        server = PhoneLocationServer(("127.0.0.1", 8765), Handler)
+        try:
+            server = PhoneLocationServer(("127.0.0.1", 8765), Handler)
+        except OSError:
+            print(BIND_FAILURE_MESSAGE, file=sys.stderr)
+            return 1
         server.token = token
         server.on_location = inbox.accept
         server.on_location_responded = inbox.responded.set

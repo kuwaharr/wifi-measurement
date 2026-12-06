@@ -312,7 +312,10 @@ class ReceiverTests(unittest.TestCase):
             redirect_stderr(io.StringIO()) as errors,
         ):
             self.assertEqual(main(), 1)
-        self.assertIn("port 8765", errors.getvalue())
+        self.assertEqual(
+            errors.getvalue(),
+            "Port 8765 is in use or has not yet been released, so wait a moment and try again.\n",
+        )
         tunnel.assert_not_called()
 
     def test_interrupt_closes_receiver(self):

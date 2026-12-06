@@ -484,6 +484,10 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(probe.main(), 1)
         tunnel.assert_not_called()
         speed.assert_not_called()
+        self.assertEqual(
+            self.errors.getvalue(),
+            "Port 8765 is in use or has not yet been released, so wait a moment and try again.\n",
+        )
 
     def test_interrupt_while_waiting_stops_tunnel_and_skips_speedtest(self):
         def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
