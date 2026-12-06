@@ -3,11 +3,12 @@
 import argparse
 import json
 import math
+import queue
 import secrets
 import sys
 import threading
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +16,10 @@ if __package__:
     from .cloudflare_tunnel import run_tunnel
 else:
     from cloudflare_tunnel import run_tunnel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.phone_location_server import PhoneLocationServer, ReceiverShutdown
 
 PAGE_PATH = Path(__file__).resolve().parents[1] / "web" / "phone-location.html"
 
@@ -242,36 +247,60 @@ def main(argv=()):
     parser.parse_args(argv)
     token = secrets.token_urlsafe(24)
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+        server = PhoneLocationServer(("127.0.0.1", 8765), Handler)
     except OSError as exc:
         print(f"Could not start receiver on port 8765. Check whether it is already in use: {exc}", file=sys.stderr)
         return 1
-    with server:
+    shutdown = ReceiverShutdown()
+    results = queue.Queue()
+    done = threading.Event()
+    receiver = tunnel = None
+    exit_code = 0
+
+    def run_worker(action):
+        try:
+            results.put((action(), None))
+        except (Exception, KeyboardInterrupt) as exc:
+            results.put((1, exc))
+        finally:
+            done.set()
+
+    try:
         server.token = token
         print("Local server: http://127.0.0.1:8765/location (accessible on this laptop only).", flush=True)
         print("Starting the tunnel automatically.", flush=True)
         print(
-            "Required JSON: latitude and longitude (numeric strings or numbers), sent_at (ISO 8601 with timezone).",
-            flush=True,
-        )
-        print(
-            "Also required: location_type (inside/outside), location_name and location_detail (nonempty text).",
-            flush=True,
-        )
-        print(
-            "Content-Type: application/json. Coordinates are converted to float and checked before display.", flush=True
+            "Required JSON: latitude, longitude, sent_at, location_type, location_name and location_detail.", flush=True
         )
         print("Ctrl+C stops both receiver and tunnel. Received data is printed without being saved.", flush=True)
-        receiver = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2})
+        receiver = threading.Thread(target=run_worker, args=(server.serve_forever,), name="location-http", daemon=True)
+        tunnel = threading.Thread(
+            target=run_worker,
+            args=(lambda: run_tunnel(token, stop_event=shutdown.event, cleanup_deadline=lambda: shutdown.deadline),),
+            name="location-tunnel",
+            daemon=True,
+        )
         receiver.start()
-        try:
-            return run_tunnel(token)
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            server.shutdown()
-            receiver.join()
-            print("\nStopped listening.", flush=True)
+        tunnel.start()
+        while not done.wait(0.1):
+            pass
+    except KeyboardInterrupt:
+        print("Stopping receiver and tunnel.", file=sys.stderr)
+    except Exception:
+        print("Could not start receiver or tunnel worker.", file=sys.stderr)
+        exit_code = 1
+    finally:
+        for error in shutdown.finish(server, receiver, tunnel):
+            print(f"Cleanup failed: {error}", file=sys.stderr)
+            exit_code = 1
+        while not results.empty():
+            code, error = results.get_nowait()
+            if error is not None:
+                print(f"Receiver or tunnel failed ({type(error).__name__}).", file=sys.stderr)
+            if code:
+                exit_code = 1
+        print("\nStopped listening." if exit_code == 0 else "\nReceiver ended with errors.", flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":

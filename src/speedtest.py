@@ -4,10 +4,12 @@ import json
 import subprocess
 
 
-def _select_fields(value, fields):
+def _select_fields(value, fields, path):
     """Keep requested fields, representing unavailable values as None."""
-    if not isinstance(value, dict):
+    if value is None:
         value = {}
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Speedtest {path}: expected a JSON object.")
     return {field: value.get(field) for field in fields}
 
 
@@ -48,17 +50,18 @@ def run_speedtest() -> dict:
     else:
         measurement = {
             "timestamp": result.get("timestamp"),
-            "ping": _select_fields(result.get("ping"), ("latency", "jitter", "low", "high")),
+            "ping": _select_fields(result.get("ping"), ("latency", "jitter", "low", "high"), "ping"),
         }
         for direction in ("download", "upload"):
             data = result.get(direction)
-            measurement[direction] = _select_fields(data, ("bandwidth", "bytes", "elapsed"))
+            measurement[direction] = _select_fields(data, ("bandwidth", "bytes", "elapsed"), direction)
             measurement[direction]["latency"] = _select_fields(
                 data.get("latency") if isinstance(data, dict) else None,
                 ("iqm", "jitter", "low", "high"),
+                f"{direction}.latency",
             )
         measurement["packetLoss"] = result.get("packetLoss")
-        measurement["server"] = _select_fields(result.get("server"), ("id", "name", "location"))
+        measurement["server"] = _select_fields(result.get("server"), ("id", "name", "location"), "server")
         return measurement
 
     raise RuntimeError(error)

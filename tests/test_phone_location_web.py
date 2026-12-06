@@ -6,20 +6,20 @@ import subprocess
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts import cloudflare_tunnel as tunnel
 from scripts import measurement_probe as measurement
 from scripts import phone_location_probe as phone
+from src.phone_location_server import PhoneLocationServer
 
 METADATA = {"location_type": "inside", "location_name": "Example Hall", "location_detail": "2nd floor"}
 
 
 class PageTests(unittest.TestCase):
     def setUp(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), phone.Handler)
+        self.server = PhoneLocationServer(("127.0.0.1", 0), phone.Handler)
         self.server.token = "session-secret"
         self.server.on_location = Mock(return_value=True)
         self.server.on_location_responded = Mock()
@@ -127,7 +127,7 @@ class WebStartupTests(unittest.TestCase):
             for value in ("shortcut", "web", "invalid"):
                 with (
                     self.subTest(module=module.__name__, value=value),
-                    patch.object(module, "ThreadingHTTPServer") as server,
+                    patch.object(module, "PhoneLocationServer") as server,
                     patch.object(module, "run_tunnel") as run,
                     redirect_stderr(io.StringIO()),
                 ):
@@ -138,14 +138,16 @@ class WebStartupTests(unittest.TestCase):
                     run.assert_not_called()
 
     def test_phone_starts_tunnel_without_arguments(self):
+        server = PhoneLocationServer(("127.0.0.1", 0), phone.Handler)
         with (
-            patch.object(phone, "ThreadingHTTPServer") as server,
-            patch.object(phone.threading, "Thread"),
+            patch.object(phone, "PhoneLocationServer", return_value=server),
             patch.object(phone, "run_tunnel", return_value=0) as run,
             redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(phone.main(), 0)
-        run.assert_called_once_with(server.return_value.token)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args, (server.token,))
+        self.assertTrue(run.call_args.kwargs["stop_event"].is_set())
 
     def test_tunnel_cli_starts_without_method_argument(self):
         with (

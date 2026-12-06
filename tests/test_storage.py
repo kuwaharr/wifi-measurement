@@ -63,7 +63,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(row["location_detail"], detail)
 
     def test_real_integer_bind_range_and_existing_rejections(self):
-        for column, path, kind, low, high in s.FIELDS:
+        for column, path, kind, low, high, _ in s.FIELDS:
             if kind != "REAL":
                 continue
             values = [2**63, 2**63 + 1, 10**400, -(2**63) - 1, True, float("nan"), float("inf")]
@@ -146,16 +146,16 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(s.save_measurement(record, self.path), 2)
         self.assertEqual(self.rows(), [{"id": number, **record} for number in (1, 2)])
         self.assertTrue(all(value is not None for row in self.rows() for value in row.values()))
-        self.assertEqual(self.execute("PRAGMA user_version"), [(1,)])
+        self.assertEqual(self.execute("PRAGMA user_version"), [(2,)])
         columns = self.execute("PRAGMA table_info(measurements)")
         self.assertEqual(len(columns), 40)
-        self.assertTrue(all(row[3] == 1 for row in columns))
+        self.assertEqual(sum(row[3] for row in columns), 13)
         self.assertEqual(
             [(r[1], r[2], r[5]) for r in columns], [("id", "INTEGER", 1)] + [(c, t, 0) for c, _, t, *_ in s.FIELDS]
         )
 
     def test_every_source_missing_none_and_parent_types(self):
-        for _, path, *_ in s.FIELDS:
+        for column, path, _, _, _, required in s.FIELDS:
             if path is None:
                 continue
             parts = path.split(".")
@@ -168,8 +168,12 @@ class StorageTests(unittest.TestCase):
                     del parent[parts[-1]]
                 else:
                     parent[parts[-1]] = None
-                with self.subTest(path=path, missing=missing), self.assertRaisesRegex(ValueError, path):
-                    s.prepare_measurement(data)
+                with self.subTest(path=path, missing=missing):
+                    if required:
+                        with self.assertRaisesRegex(ValueError, path):
+                            s.prepare_measurement(data)
+                    else:
+                        self.assertIsNone(s.prepare_measurement(data)[column])
             for index in range(len(parts) - 1):
                 data = copy.deepcopy(self.measurement)
                 parent = data
@@ -183,10 +187,23 @@ class StorageTests(unittest.TestCase):
                     s.prepare_measurement(data)
         self.assertEqual(self.rows(), [])
 
+    def test_direct_records_cover_missing_values_for_every_column(self):
+        original = s.prepare_measurement(self.measurement)
+        for column, _, _, _, _, required in s.FIELDS:
+            with self.subTest(column=column):
+                record = original.copy()
+                del record[column]
+                if required:
+                    with self.assertRaisesRegex(ValueError, "missing value"):
+                        s.save_measurement(record, self.path)
+                else:
+                    row_id = s.save_measurement(record, self.path)
+                    self.assertIsNone(self.rows()[row_id - 1][column])
+
     def test_types_ranges_and_direct_record_validation(self):
         original = s.prepare_measurement(self.measurement)
-        for column, _, kind, low, high in s.FIELDS:
-            invalid = [None, True, [], {}]
+        for column, _, kind, low, high, required in s.FIELDS:
+            invalid = [True, [], {}] + ([None] if required else [])
             if kind != "TEXT":
                 invalid += ["1", float("nan"), float("inf")]
                 if low is not None:
@@ -241,7 +258,9 @@ class StorageTests(unittest.TestCase):
 
     def test_database_constraints(self):
         record = s.prepare_measurement(self.measurement)
-        for column in record:
+        for column, _, _, _, _, required in s.FIELDS:
+            if not required:
+                continue
             invalid = record | {column: None}
             with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
                 self.execute(
@@ -360,6 +379,126 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(error.exception.outcome, "saved")
         self.assertEqual(len(self.rows()), 1)
 
+    def legacy_rows(self):
+        # Reproduce the v1 DDL and insert rows with nonconsecutive IDs.
+        self.execute("DROP TABLE measurements")
+        fields = ["id INTEGER PRIMARY KEY NOT NULL"] + [f"{name} {kind} NOT NULL" for name, _, kind, *_ in s.FIELDS]
+        self.execute("CREATE TABLE measurements (" + ", ".join(fields + list(s.CHECKS)) + ")")
+        self.execute("PRAGMA user_version=1")
+        record = s.prepare_measurement(self.measurement)
+        columns = ", ".join(["id", *record])
+        placeholders = ", ".join(["?"] * 40)
+        for row_id in (7, 42):
+            self.execute(f"INSERT INTO measurements ({columns}) VALUES ({placeholders})", [row_id, *record.values()])
+        return self.rows()
+
+    def test_migration_preserves_rows_and_appends_nullable_measurement(self):
+        original = self.legacy_rows()
+        s.initialize_database(self.path)
+        self.assertEqual(self.rows(), original)
+        self.assertEqual(self.execute("PRAGMA user_version"), [(2,)])
+        s.initialize_database(self.path)
+        record = s.prepare_measurement(self.measurement)
+        record.pop("packet_loss")
+        record.update(wifi_ssid=None, wifi_ssid_hex="ff")
+        self.assertEqual(s.save_measurement(record, self.path), 43)
+        self.assertIsNone(self.rows()[-1]["packet_loss"])
+        self.assertIsNone(self.rows()[-1]["wifi_ssid"])
+        self.assertEqual(self.rows()[-1]["wifi_ssid_hex"], "ff")
+
+    def test_migration_rolls_back_each_precommit_stage(self):
+        connect = sqlite3.connect
+        for statement in (
+            "CREATE TABLE",
+            "INSERT INTO",
+            "SELECT id,",
+            "DROP TABLE",
+            "ALTER TABLE",
+            "PRAGMA user_version=2",
+        ):
+            for failure in (OSError("migration failed"), KeyboardInterrupt()):
+                with self.subTest(statement=statement, failure=type(failure)):
+                    original = self.legacy_rows()
+
+                    class InterruptedMigration(sqlite3.Connection):
+                        def execute(self, sql, *args):
+                            result = super().execute(sql, *args)
+                            if sql.startswith(statement):
+                                raise failure
+                            return result
+
+                    with patch.object(
+                        s.sqlite3, "connect", side_effect=lambda *a, **k: connect(*a, **k, factory=InterruptedMigration)
+                    ):
+                        with self.assertRaises(type(failure)):
+                            s.initialize_database(self.path)
+                    self.assertEqual(self.execute("PRAGMA user_version"), [(1,)])
+                    self.assertEqual(self.rows(), original)
+                    self.assertEqual(
+                        self.execute("SELECT name FROM sqlite_schema WHERE type='table'"), [("measurements",)]
+                    )
+
+    def test_migration_commit_or_close_failure_keeps_an_intact_version(self):
+        connect = sqlite3.connect
+        for stage, version in (("before commit", 1), ("after commit", 2), ("close", 2)):
+            with self.subTest(stage=stage):
+                original = self.legacy_rows()
+
+                class InterruptedCommit(sqlite3.Connection):
+                    def commit(self):
+                        if stage == "before commit":
+                            raise OSError("commit")
+                        super().commit()
+                        if stage == "after commit":
+                            raise OSError("commit result")
+
+                    def close(self):
+                        super().close()
+                        if stage == "close":
+                            raise OSError("close")
+
+                with patch.object(
+                    s.sqlite3, "connect", side_effect=lambda *a, **k: connect(*a, **k, factory=InterruptedCommit)
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "Check the database"):
+                        s.initialize_database(self.path)
+                self.assertEqual(self.execute("PRAGMA user_version"), [(version,)])
+                self.assertEqual(self.rows(), original)
+                with patch.object(s, "_migrate_database", wraps=s._migrate_database) as migrate:
+                    s.initialize_database(self.path)
+                self.assertEqual(migrate.call_count, int(version == 1))
+                self.assertEqual(self.rows(), original)
+
+    def test_migration_rejects_dependent_schema_objects(self):
+        for ddl in (
+            "CREATE INDEX by_name ON measurements(location_name)",
+            "CREATE VIEW names AS SELECT location_name FROM measurements",
+            "CREATE TRIGGER keep_rows AFTER INSERT ON measurements BEGIN SELECT 1; END",
+            "CREATE TABLE related (measurement_id REFERENCES measurements(id))",
+        ):
+            with self.subTest(ddl=ddl), tempfile.TemporaryDirectory() as directory:
+                self.path = Path(directory) / "legacy.db"
+                s.initialize_database(self.path)
+                original = self.legacy_rows()
+                self.execute(ddl)
+                with self.assertRaisesRegex(ValueError, "Additional database objects"):
+                    s.initialize_database(self.path)
+                self.assertEqual(self.execute("PRAGMA user_version"), [(1,)])
+                self.assertEqual(self.rows(), original)
+
+    def test_migration_read_only_preserves_v1(self):
+        original = self.legacy_rows()
+        connect = sqlite3.connect
+        with patch.object(
+            s.sqlite3,
+            "connect",
+            side_effect=lambda path, **kwargs: connect(path.as_uri() + "?mode=ro", uri=True, **kwargs),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                s.initialize_database(self.path)
+        self.assertEqual(self.execute("PRAGMA user_version"), [(1,)])
+        self.assertEqual(self.rows(), original)
+
     def test_default_path_independent_of_working_directory(self):
         previous = Path.cwd()
         try:
@@ -403,7 +542,7 @@ class StorageTests(unittest.TestCase):
         class InterruptedDDL(sqlite3.Connection):
             def execute(self, sql, *args):
                 cursor = super().execute(sql, *args)
-                if sql.startswith("PRAGMA user_version=1"):
+                if sql.startswith("PRAGMA user_version=2"):
                     raise KeyboardInterrupt()
                 return cursor
 

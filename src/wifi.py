@@ -194,12 +194,12 @@ def get_wifi_info() -> dict:
         def query(opcode, structure):
             data, size, kind = PVOID(), DWORD(), LONG()
             try:
-                _check(
-                    "WlanQueryInterface",
-                    api.WlanQueryInterface(
-                        handle, c.byref(guid), opcode, None, c.byref(size), c.byref(data), c.byref(kind)
-                    ),
+                code = api.WlanQueryInterface(
+                    handle, c.byref(guid), opcode, None, c.byref(size), c.byref(data), c.byref(kind)
                 )
+                if opcode == 8 and code == 50:
+                    return None
+                _check("WlanQueryInterface", code)
                 if size.value < c.sizeof(structure):
                     raise RuntimeError("WlanQueryInterface returned an undersized buffer.")
                 return _copy(data, structure)
@@ -207,43 +207,58 @@ def get_wifi_info() -> dict:
                 if data.value:
                     api.WlanFreeMemory(data)
 
+        def get_channel():
+            value = query(8, DWORD)
+            if value is None:
+                return None
+            if value.value <= 0:
+                raise RuntimeError("Wi-Fi API returned an invalid channel.")
+            return value.value
+
+        def get_bss(key):
+            pointer = PVOID()
+            try:
+                code = api.WlanGetNetworkBssList(handle, c.byref(guid), None, 3, 0, None, c.byref(pointer))
+                if code == 50:
+                    return None, None
+                _check("WlanGetNetworkBssList", code)
+                header = _copy(pointer, DWORD * 2)
+                total, count = header
+                offset = WLAN_BSS_LIST.wlanBssEntries.offset
+                if total < offset or count > (total - offset) // c.sizeof(WLAN_BSS_ENTRY):
+                    raise RuntimeError("Invalid Wi-Fi BSS list size or count.")
+                matches = []
+                for index in range(count):
+                    entry = WLAN_BSS_ENTRY.from_buffer_copy(
+                        c.string_at(pointer.value + offset + index * c.sizeof(WLAN_BSS_ENTRY), c.sizeof(WLAN_BSS_ENTRY))
+                    )
+                    if (_ssid(entry.dot11Ssid), bytes(entry.dot11Bssid), entry.dot11BssType) == key:
+                        matches.append(entry)
+                if not matches:
+                    return None, None
+                latest = max(entry.ullHostTimestamp for entry in matches)
+                values = {
+                    (entry.lRssi, entry.ulChCenterFrequency) for entry in matches if entry.ullHostTimestamp == latest
+                }
+                if len(values) != 1:
+                    raise RuntimeError("Ambiguous Wi-Fi BSS observations at the same timestamp.")
+                rssi, frequency = values.pop()
+                if frequency <= 0:
+                    raise RuntimeError("Wi-Fi API returned an invalid center frequency.")
+                return rssi, frequency
+            finally:
+                if pointer.value:
+                    api.WlanFreeMemory(pointer)
+
         before = query(7, WLAN_CONNECTION_ATTRIBUTES)
         key = _connection_key(before)
-        channel = query(8, DWORD).value
-        if channel <= 0:
-            raise RuntimeError("Wi-Fi API returned an invalid channel.")
-        pointer = PVOID()
-        try:
-            _check(
-                "WlanGetNetworkBssList",
-                api.WlanGetNetworkBssList(handle, c.byref(guid), None, 3, 0, None, c.byref(pointer)),
-            )
-            header = _copy(pointer, DWORD * 2)
-            total, count = header
-            offset = WLAN_BSS_LIST.wlanBssEntries.offset
-            if total < offset or count > (total - offset) // c.sizeof(WLAN_BSS_ENTRY):
-                raise RuntimeError("Invalid Wi-Fi BSS list size or count.")
-            matches = []
-            for index in range(count):
-                entry = WLAN_BSS_ENTRY.from_buffer_copy(
-                    c.string_at(pointer.value + offset + index * c.sizeof(WLAN_BSS_ENTRY), c.sizeof(WLAN_BSS_ENTRY))
-                )
-                if (_ssid(entry.dot11Ssid), bytes(entry.dot11Bssid), entry.dot11BssType) == key:
-                    matches.append(entry)
-            if not matches:
-                raise RuntimeError("No BSS entry matches the connected Wi-Fi.")
-            latest = max(entry.ullHostTimestamp for entry in matches)
-            values = {(entry.lRssi, entry.ulChCenterFrequency) for entry in matches if entry.ullHostTimestamp == latest}
-            if len(values) != 1:
-                raise RuntimeError("Ambiguous Wi-Fi BSS observations at the same timestamp.")
-            rssi, frequency = values.pop()
-            if frequency <= 0:
-                raise RuntimeError("Wi-Fi API returned an invalid center frequency.")
-        finally:
-            if pointer.value:
-                api.WlanFreeMemory(pointer)
-        if _connection_key(query(7, WLAN_CONNECTION_ATTRIBUTES)) != key or query(8, DWORD).value != channel:
-            raise RuntimeError("Wi-Fi connection or channel changed during acquisition.")
+        channel = get_channel()
+        rssi, frequency = get_bss(key)
+        if _connection_key(query(7, WLAN_CONNECTION_ATTRIBUTES)) != key:
+            raise RuntimeError("Wi-Fi connection changed during acquisition.")
+        after_channel = get_channel()
+        if channel is not None and after_channel is not None and channel != after_channel:
+            raise RuntimeError("Wi-Fi channel changed during acquisition.")
         raw_ssid, mac, _ = key
         try:
             ssid = raw_ssid.decode("utf-8", errors="strict")

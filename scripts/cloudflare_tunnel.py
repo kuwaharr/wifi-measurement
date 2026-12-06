@@ -7,27 +7,49 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-PUBLIC_URL_PATTERN = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)")
+PUBLIC_URL_PATTERN = re.compile(r"https://[^\s|<>\x22\x27]+", re.IGNORECASE)
+QUICK_TUNNEL_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com", re.IGNORECASE)
+LOG_WARNING = re.compile(r"^\s*(?:\S+\s+)?(?:ERR|WRN|ERROR|WARN|WARNING)\b", re.IGNORECASE)
 
 
 class TunnelCleanupError(RuntimeError):
     """The tunnel resources could not be fully released."""
 
 
+def _public_origin(candidate):
+    if any(character.isspace() or ord(character) < 32 for character in candidate):
+        raise ValueError("Expected a Cloudflare Quick Tunnel HTTPS URL.")
+    parsed = urlsplit(candidate)
+    if (
+        parsed.scheme != "https"
+        or not QUICK_TUNNEL_HOST.fullmatch(parsed.netloc)
+        or parsed.netloc.lower() in {"api.trycloudflare.com", "www.trycloudflare.com"}
+        or parsed.path not in {"", "/"}
+        or "?" in candidate
+        or "#" in candidate
+    ):
+        raise ValueError("Expected a Cloudflare Quick Tunnel HTTPS URL.")
+    return f"https://{parsed.netloc}"
+
+
 def extract_public_url(line):
-    match = PUBLIC_URL_PATTERN.search(line)
-    return match.group(0) if match else None
+    if LOG_WARNING.search(line):
+        return None
+    for match in PUBLIC_URL_PATTERN.finditer(line):
+        try:
+            return _public_origin(match.group())
+        except ValueError:
+            continue
+    return None
 
 
 def build_web_location_url(public_url, token):
-    if PUBLIC_URL_PATTERN.fullmatch(public_url) is None:
-        raise ValueError("Expected a Cloudflare Quick Tunnel HTTPS URL.")
+    origin = _public_origin(public_url)
     if not token:
         raise ValueError("A receiver token is required.")
-    return f"{public_url}/phone-location?{urlencode({'token': token})}"
+    return f"{origin}/phone-location?{urlencode({'token': token})}"
 
 
 def print_qr_code(url):
@@ -57,7 +79,7 @@ def main():
     return run_tunnel(args.token)
 
 
-def run_tunnel(token, *, stop_event=None, on_ready=None):
+def run_tunnel(token, *, stop_event=None, on_ready=None, cleanup_deadline=None):
     """Display the destination QR and monitor cloudflared until interrupted or failed."""
     if stop_event is not None and stop_event.is_set():
         return 0
@@ -85,7 +107,6 @@ def run_tunnel(token, *, stop_event=None, on_ready=None):
 
     messages = queue.Queue()
     reader = threading.Thread(target=_read_output, args=(process.stdout, messages), daemon=True)
-    recent_logs = deque(maxlen=20)
     public_url = None
     deadline = time.monotonic() + 60
     try:
@@ -100,8 +121,9 @@ def run_tunnel(token, *, stop_event=None, on_ready=None):
             except queue.Empty:
                 continue
             if line is None:
-                raise RuntimeError(f"cloudflared stopped unexpectedly (exit code {process.wait(timeout=5)}).")
-            recent_logs.append(line)
+                code = process.poll()
+                detail = f"exit code {code}" if code is not None else "output stream closed"
+                raise RuntimeError(f"cloudflared stopped unexpectedly ({detail}).")
             found_url = extract_public_url(line)
             if found_url and public_url is None:
                 public_url = found_url
@@ -118,35 +140,47 @@ def run_tunnel(token, *, stop_event=None, on_ready=None):
                 print("This temporary URL can change each time you restart the tunnel.", flush=True)
                 if on_ready is not None:
                     on_ready()
-            elif public_url and re.search(r"\b(?:ERR|WRN)\b", line):
-                print(f"cloudflared: {line}", file=sys.stderr, flush=True)
+            elif public_url and LOG_WARNING.search(line):
+                print("cloudflared reported a warning or error.", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         print("\nStopping the tunnel...", flush=True)
         return 0
     except (RuntimeError, subprocess.TimeoutExpired, UnicodeError) as exc:
         print(str(exc), file=sys.stderr)
-        print("Recent cloudflared output:", file=sys.stderr)
-        for line in recent_logs:
-            print(line, file=sys.stderr)
         return 1
     finally:
-        try:
+        deadline = cleanup_deadline() if cleanup_deadline is not None else None
+        if deadline is None:
+            deadline = time.monotonic() + 20
+        _stop_process(process, reader, deadline)
+
+
+def _stop_process(process, reader, deadline):
+    def remaining(limit):
+        return min(limit, max(0, deadline - time.monotonic()))
+
+    failure = None
+    try:
+        if process.poll() is None:
             try:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-            finally:
-                if reader.ident is not None:
-                    reader.join(timeout=2)
-                process.stdout.close()
-            if reader.is_alive():
-                raise RuntimeError("Cloudflare output reader did not stop.")
-        except Exception as exc:
-            raise TunnelCleanupError(f"Could not clean up cloudflared: {exc}") from exc
+                process.terminate()
+                process.wait(timeout=remaining(5))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=remaining(5))
+    except Exception as exc:
+        failure = exc
+    try:
+        if reader.ident is not None:
+            reader.join(timeout=remaining(2))
+        if reader.is_alive():
+            raise RuntimeError("Cloudflare output reader did not stop.")
+        # Closing a stream still held by its reader can itself block.
+        process.stdout.close()
+    except Exception as exc:
+        failure = failure or exc
+    if failure is not None:
+        raise TunnelCleanupError("Could not stop the cloudflared process or its output reader.") from failure
 
 
 if __name__ == "__main__":

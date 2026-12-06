@@ -143,12 +143,28 @@ class WifiTests(unittest.TestCase):
 
     def test_api_errors_and_release(self):
         for stage in ("open", "enum", "query", "bss", "close"):
-            for code in (5, 1062, 50):
+            for code in (5, 1062) if stage == "bss" else (5, 1062, 50):
                 with self.subTest(stage=stage, code=code):
                     api = FakeApi()
                     api.errors[stage] = code
                     with self.assertRaisesRegex(RuntimeError, f"error {code}"):
                         self.read(api)
+
+    def test_only_optional_unsupported_queries_return_missing_values(self):
+        api = FakeApi()
+        api.errors["bss"] = 50
+        original = api.WlanQueryInterface
+
+        def query(handle, guid, opcode, reserved, size, output, kind):
+            if opcode == 8:
+                return 50
+            return original(handle, guid, opcode, reserved, size, output, kind)
+
+        api.WlanQueryInterface = query
+        result = self.read(api)
+        for key in ("rssi_dbm", "frequency_khz", "channel"):
+            self.assertIsNone(result[key])
+        self.assertEqual(result["signal_quality_percent"], 71)
 
     def test_invalid_values_and_changes(self):
         for case in (
@@ -161,7 +177,6 @@ class WifiTests(unittest.TestCase):
             "change",
             "size",
             "total",
-            "no_bss",
         ):
             with self.subTest(case=case):
                 api = FakeApi()
@@ -181,8 +196,6 @@ class WifiTests(unittest.TestCase):
                     api.change = True
                 if case in ("size", "total"):
                     api.errors[case] = True
-                if case == "no_bss":
-                    api.entries = []
                 with self.assertRaises(RuntimeError):
                     self.read(api)
 
@@ -209,8 +222,9 @@ class WifiTests(unittest.TestCase):
                     entry.dot11Ssid.ucSSID[0] = 99
                 else:
                     entry.dot11BssType = 2
-                with self.assertRaisesRegex(RuntimeError, "No BSS entry"):
-                    self.read(api)
+                result = self.read(api)
+                self.assertIsNone(result["rssi_dbm"])
+                self.assertIsNone(result["frequency_khz"])
 
     def test_quality_boundaries_and_unsupported_connection(self):
         for quality in (0, 100):

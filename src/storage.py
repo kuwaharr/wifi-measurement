@@ -1,4 +1,4 @@
-"""Validate and persist one complete raw measurement using SQLite."""
+"""Validate and persist raw measurements using SQLite."""
 
 import math
 import re
@@ -8,48 +8,48 @@ from pathlib import Path
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / "measurements.db"
 
-# Column, source path, SQL type, minimum, maximum. This is also the validation schema.
+# Column, source path, SQL type, minimum, maximum, required. This is also the validation schema.
 FIELDS = [
-    ("latitude", "location.latitude", "REAL", -90, 90),
-    ("longitude", "location.longitude", "REAL", -180, 180),
-    ("location_sent_at", "location.sent_at", "TEXT", None, None),
-    ("location_received_at", "location.received_at", "TEXT", None, None),
-    ("location_type", "location.location_type", "TEXT", None, None),
-    ("location_name", "location.location_name", "TEXT", None, None),
-    ("location_detail", "location.location_detail", "TEXT", None, None),
-    ("attempt_count", None, "INTEGER", 1, 1),
+    ("latitude", "location.latitude", "REAL", -90, 90, True),
+    ("longitude", "location.longitude", "REAL", -180, 180, True),
+    ("location_sent_at", "location.sent_at", "TEXT", None, None, True),
+    ("location_received_at", "location.received_at", "TEXT", None, None, True),
+    ("location_type", "location.location_type", "TEXT", None, None, True),
+    ("location_name", "location.location_name", "TEXT", None, None, True),
+    ("location_detail", "location.location_detail", "TEXT", None, None, True),
+    ("attempt_count", None, "INTEGER", 1, 1, True),
 ]
-for name, kind, low, high in (
-    ("ssid", "TEXT", None, None),
-    ("ssid_hex", "TEXT", None, None),
-    ("bssid", "TEXT", None, None),
-    ("signal_quality_percent", "INTEGER", 0, 100),
-    ("rssi_dbm", "INTEGER", None, None),
-    ("channel", "INTEGER", 1, None),
-    ("frequency_khz", "INTEGER", 1, None),
-    ("captured_at", "TEXT", None, None),
+for name, kind, low, high, required in (
+    ("ssid", "TEXT", None, None, False),
+    ("ssid_hex", "TEXT", None, None, True),
+    ("bssid", "TEXT", None, None, True),
+    ("signal_quality_percent", "INTEGER", 0, 100, False),
+    ("rssi_dbm", "INTEGER", None, None, False),
+    ("channel", "INTEGER", 1, None, False),
+    ("frequency_khz", "INTEGER", 1, None, False),
+    ("captured_at", "TEXT", None, None, False),
 ):
-    FIELDS.append((f"wifi_{name}", f"wifi.{name}", kind, low, high))
-FIELDS.append(("speedtest_timestamp", "speedtest.timestamp", "TEXT", None, None))
+    FIELDS.append((f"wifi_{name}", f"wifi.{name}", kind, low, high, required))
+FIELDS.append(("speedtest_timestamp", "speedtest.timestamp", "TEXT", None, None, False))
 for name in ("latency", "jitter", "low", "high"):
     column = {"latency": "latency", "jitter": "jitter", "low": "latency_low", "high": "latency_high"}[name]
-    FIELDS.append((f"idle_{column}", f"speedtest.ping.{name}", "REAL", 0, None))
+    FIELDS.append((f"idle_{column}", f"speedtest.ping.{name}", "REAL", 0, None, False))
 for direction in ("download", "upload"):
     for name in ("bandwidth", "bytes", "elapsed"):
-        FIELDS.append((f"{direction}_{name}", f"speedtest.{direction}.{name}", "INTEGER", 0, None))
+        FIELDS.append((f"{direction}_{name}", f"speedtest.{direction}.{name}", "INTEGER", 0, None, name == "bandwidth"))
     for name, column in (
         ("iqm", "loaded_latency"),
         ("jitter", "loaded_jitter"),
         ("low", "latency_low"),
         ("high", "latency_high"),
     ):
-        FIELDS.append((f"{direction}_{column}", f"speedtest.{direction}.latency.{name}", "REAL", 0, None))
+        FIELDS.append((f"{direction}_{column}", f"speedtest.{direction}.latency.{name}", "REAL", 0, None, False))
 FIELDS.extend(
     [
-        ("packet_loss", "speedtest.packetLoss", "REAL", 0, 100),
-        ("server_id", "speedtest.server.id", "INTEGER", 1, None),
-        ("server_name", "speedtest.server.name", "TEXT", None, None),
-        ("server_location", "speedtest.server.location", "TEXT", None, None),
+        ("packet_loss", "speedtest.packetLoss", "REAL", 0, 100, False),
+        ("server_id", "speedtest.server.id", "INTEGER", 1, None, False),
+        ("server_name", "speedtest.server.name", "TEXT", None, None, False),
+        ("server_location", "speedtest.server.location", "TEXT", None, None, False),
     ]
 )
 TIME_COLUMNS = {"location_sent_at", "location_received_at", "wifi_captured_at", "speedtest_timestamp"}
@@ -73,12 +73,17 @@ class StorageError(RuntimeError):
 
 
 def _validate_record(record):
-    if not isinstance(record, dict) or set(record) != {field[0] for field in FIELDS}:
+    if not isinstance(record, dict) or set(record) - {field[0] for field in FIELDS}:
         raise ValueError("Measurement record has an invalid column set.")
     result = {}
-    for column, path, kind, low, high in FIELDS:
-        value = record[column]
+    for column, path, kind, low, high, required in FIELDS:
+        value = record.get(column)
         label = path or column
+        if value is None:
+            if required:
+                raise ValueError(f"{label}: missing value")
+            result[column] = None
+            continue
         try:
             if kind == "INTEGER":
                 valid = type(value) is int and -(2**63) <= value < 2**63
@@ -106,7 +111,7 @@ def _validate_record(record):
                     raise ValueError("leading or trailing whitespace is not allowed")
                 if not 1 <= len(value) <= limit or "\0" in value:
                     raise ValueError("invalid length or NUL")
-            if column in ("server_name", "server_location") and not value.strip():
+            if column in ("server_name", "server_location") and (not value.strip() or "\0" in value):
                 raise ValueError("nonblank text required")
             if column == "wifi_bssid" and not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", value):
                 raise ValueError("expected six-byte BSSID")
@@ -114,10 +119,12 @@ def _validate_record(record):
             raise ValueError(f"{label}: {exc}") from exc
         result[column] = value
     try:
-        ssid = result["wifi_ssid"].encode("utf-8")
         hex_value = result["wifi_ssid_hex"]
-        if len(ssid) > 32 or not re.fullmatch(r"(?:[0-9a-fA-F]{2})*", hex_value) or bytes.fromhex(hex_value) != ssid:
-            raise ValueError("SSID bytes and hex must match (maximum 32 bytes)")
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{2}){0,32}", hex_value):
+            raise ValueError("Expected up to 32 bytes in hex")
+        ssid = result["wifi_ssid"]
+        if ssid is not None and ssid.encode("utf-8") != bytes.fromhex(hex_value):
+            raise ValueError("SSID bytes and hex must match")
     except (ValueError, UnicodeError) as exc:
         raise ValueError(f"wifi.ssid / wifi.ssid_hex: {exc}") from exc
     return result
@@ -132,20 +139,55 @@ def prepare_measurement(measurement) -> dict:
             value = 1
         else:
             for part in path.split("."):
-                if not isinstance(value, dict) or part not in value:
-                    raise ValueError(f"{path}: missing value or invalid parent dictionary")
-                value = value[part]
+                if value is None:
+                    break
+                if not isinstance(value, dict):
+                    raise ValueError(f"{path}: invalid parent dictionary")
+                value = value.get(part)
         record[column] = value
     return _validate_record(record)
 
 
-def _check_schema(connection):
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    columns = connection.execute("PRAGMA table_info(measurements)").fetchall()
-    expected = [("id", "INTEGER", 1, 1)] + [(c, t, 1, 0) for c, _, t, *_ in FIELDS]
-    actual = [(row[1], row[2].upper(), row[3], row[5]) for row in columns]
-    if version != 1 or actual != expected:
+def _table_definition(table, version):
+    columns = ["id INTEGER PRIMARY KEY NOT NULL"]
+    for column, _, kind, _, _, required in FIELDS:
+        constraint = " NOT NULL" if version == 1 or required else ""
+        columns.append(f"{column} {kind}{constraint}")
+    return f"CREATE TABLE {table} (" + ", ".join(columns + list(CHECKS)) + ")"
+
+
+def _check_schema(connection, version=2):
+    actual_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    definition = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='measurements'"
+    ).fetchone()
+    expected = _table_definition("measurements", version)
+    # ALTER TABLE quotes the destination name when it rewrites sqlite_schema.
+    actual = definition[0].replace('"measurements"', "measurements", 1) if definition is not None else None
+    if actual_version != version or actual != expected:
         raise ValueError("Incompatible measurement database schema or user_version.")
+
+
+def _migrate_database(connection):
+    _check_schema(connection, 1)
+    objects = connection.execute(
+        "SELECT name FROM sqlite_schema WHERE name != 'measurements' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    if objects:
+        raise ValueError("Additional database objects prevent a safe measurement migration.")
+    connection.execute(_table_definition("measurements_v2", 2))
+    columns = ", ".join(["id", *(field[0] for field in FIELDS)])
+    connection.execute(f"INSERT INTO measurements_v2 ({columns}) SELECT {columns} FROM measurements")
+    source = f"SELECT {columns} FROM measurements"
+    target = f"SELECT {columns} FROM measurements_v2"
+    count = connection.execute(
+        "SELECT (SELECT count(*) FROM measurements) = (SELECT count(*) FROM measurements_v2)"
+    ).fetchone()[0]
+    if not count or connection.execute(f"{source} EXCEPT {target}").fetchone() is not None:
+        raise ValueError("Migrated measurement rows do not match the original rows.")
+    connection.execute("DROP TABLE measurements")
+    connection.execute("ALTER TABLE measurements_v2 RENAME TO measurements")
+    connection.execute("PRAGMA user_version=2")
 
 
 def _close(connection, original_error=False):
@@ -159,6 +201,7 @@ def _close(connection, original_error=False):
 def initialize_database(path=DEFAULT_DB_PATH) -> None:
     """Prepare a compatible database and release its write lock before acquisition."""
     connection = sqlite3.connect(path, timeout=5.0)
+    migration_committing = False
     try:
         connection.execute("BEGIN IMMEDIATE")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -166,19 +209,28 @@ def initialize_database(path=DEFAULT_DB_PATH) -> None:
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
         if version == 0 and not tables:
-            columns = ["id INTEGER PRIMARY KEY NOT NULL"] + [f"{c} {t} NOT NULL" for c, _, t, *_ in FIELDS]
-            connection.execute("CREATE TABLE measurements (" + ", ".join(columns + list(CHECKS)) + ")")
-            connection.execute("PRAGMA user_version=1")
+            connection.execute(_table_definition("measurements", 2))
+            connection.execute("PRAGMA user_version=2")
+        elif version == 1:
+            _migrate_database(connection)
         _check_schema(connection)
+        migration_committing = version == 1
         connection.commit()
-    except BaseException:
+        _close(connection)
+    except BaseException as exc:
         try:
             connection.rollback()
         except BaseException:
             pass
         _close(connection, original_error=True)
+        if migration_committing:
+            message = (
+                "Database migration interrupted or failed during commit or close. Check the database before retrying."
+            )
+            if isinstance(exc, KeyboardInterrupt):
+                raise KeyboardInterrupt(message) from exc
+            raise RuntimeError(message) from exc
         raise
-    _close(connection)
 
 
 def save_measurement(record, path=DEFAULT_DB_PATH) -> int:
@@ -201,7 +253,7 @@ def save_measurement(record, path=DEFAULT_DB_PATH) -> int:
         connection.commit()
         committed = True
     except BaseException as exc:
-        outcome = "unknown" if committing else "not saved"
+        outcome = "saved" if committed else ("unknown" if committing else "not saved")
         try:
             connection.rollback()
             if isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) in (
@@ -216,12 +268,14 @@ def save_measurement(record, path=DEFAULT_DB_PATH) -> int:
         if isinstance(exc, KeyboardInterrupt):
             # Keep interruption semantics while carrying the commit outcome to the caller.
             exc.outcome = outcome
+            exc.row_id = row_id if committed else None
             raise
         raise StorageError(str(exc), outcome) from exc
     try:
         _close(connection)
     except KeyboardInterrupt as exc:
         exc.outcome = "saved"
+        exc.row_id = row_id
         raise
     except Exception as exc:
         raise StorageError(str(exc), "saved" if committed else "unknown", row_id) from exc

@@ -5,10 +5,10 @@ import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
-from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 from scripts.phone_location_probe import Handler, main, validate_location
+from src.phone_location_server import PhoneLocationServer
 
 METADATA = {"location_type": "inside", "location_name": "Example Hall", "location_detail": "2nd floor"}
 
@@ -16,7 +16,7 @@ METADATA = {"location_type": "inside", "location_name": "Example Hall", "locatio
 class ReceiverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server = PhoneLocationServer(("127.0.0.1", 0), Handler)
         cls.server.token = "test-session"
         cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.02})
         cls.thread.start()
@@ -307,7 +307,7 @@ class ReceiverTests(unittest.TestCase):
 
     def test_port_in_use_reports_failure(self):
         with (
-            patch("scripts.phone_location_probe.ThreadingHTTPServer", side_effect=OSError("Address in use")),
+            patch("scripts.phone_location_probe.PhoneLocationServer", side_effect=OSError("Address in use")),
             patch("scripts.phone_location_probe.run_tunnel") as tunnel,
             redirect_stderr(io.StringIO()) as errors,
         ):
@@ -316,19 +316,21 @@ class ReceiverTests(unittest.TestCase):
         tunnel.assert_not_called()
 
     def test_interrupt_closes_receiver(self):
+        server = PhoneLocationServer(("127.0.0.1", 0), Handler)
+
+        def tunnel(token, *, stop_event, cleanup_deadline):
+            stop_event.wait(3)
+            return 0
+
         with (
-            patch("scripts.phone_location_probe.ThreadingHTTPServer") as server_type,
-            patch("scripts.phone_location_probe.threading.Thread") as thread_type,
-            patch("scripts.phone_location_probe.run_tunnel", side_effect=KeyboardInterrupt) as tunnel,
-            redirect_stdout(io.StringIO()) as output,
+            patch("scripts.phone_location_probe.PhoneLocationServer", return_value=server),
+            patch("scripts.phone_location_probe.run_tunnel", side_effect=tunnel),
+            redirect_stdout(io.StringIO()),
         ):
-            server = server_type.return_value
-            self.assertEqual(main(), 0)
-        server.__exit__.assert_called_once()
-        tunnel.assert_called_once_with(server.token)
-        server.shutdown.assert_called_once()
-        thread_type.return_value.join.assert_called_once()
-        self.assertIn("Stopped listening", output.getvalue())
+            # Inject the interrupt during startup, before either worker begins.
+            with patch("threading.Thread.start", side_effect=KeyboardInterrupt):
+                self.assertEqual(main(), 0)
+        self.assertEqual(server.socket.fileno(), -1)
 
 
 class CallbackTests(unittest.TestCase):
@@ -336,7 +338,7 @@ class CallbackTests(unittest.TestCase):
     location = ReceiverTests.location
 
     def setUp(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = PhoneLocationServer(("127.0.0.1", 0), Handler)
         self.server.token = "test-session"
         self.callback = Mock(return_value=True)
         self.notified = threading.Event()
@@ -417,11 +419,11 @@ class MainLifecycleTests(unittest.TestCase):
                 servers = []
 
                 def make_server(address, handler):
-                    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                    server = PhoneLocationServer(("127.0.0.1", 0), handler)
                     servers.append(server)
                     return server
 
-                def tunnel(token):
+                def tunnel(token, *, stop_event, cleanup_deadline):
                     server = servers[0]
                     self.assertEqual(token, server.token)
                     connection = http.client.HTTPConnection(*server.server_address, timeout=3)
@@ -447,28 +449,25 @@ class MainLifecycleTests(unittest.TestCase):
                     return exit_code
 
                 with (
-                    patch("scripts.phone_location_probe.ThreadingHTTPServer", side_effect=make_server),
+                    patch("scripts.phone_location_probe.PhoneLocationServer", side_effect=make_server),
                     patch("scripts.phone_location_probe.run_tunnel", side_effect=tunnel),
                     redirect_stdout(io.StringIO()) as output,
                 ):
                     self.assertEqual(main(), exit_code)
                 self.assertIn('"sent_at": "2026-11-04T12:00:00Z"', output.getvalue())
                 self.assertEqual(servers[0].socket.fileno(), -1)
-                with ThreadingHTTPServer(servers[0].server_address, Handler):
-                    pass
 
     def test_unexpected_tunnel_exception_closes_server_and_joins_thread(self):
+        server = PhoneLocationServer(("127.0.0.1", 0), Handler)
         with (
-            patch("scripts.phone_location_probe.ThreadingHTTPServer") as server_type,
-            patch("scripts.phone_location_probe.threading.Thread") as thread_type,
+            patch("scripts.phone_location_probe.PhoneLocationServer", return_value=server),
             patch("scripts.phone_location_probe.run_tunnel", side_effect=RuntimeError("failed")),
             redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
         ):
-            with self.assertRaises(RuntimeError):
-                main()
-        server_type.return_value.shutdown.assert_called_once()
-        server_type.return_value.__exit__.assert_called_once()
-        thread_type.return_value.join.assert_called_once()
+            self.assertEqual(main(), 1)
+        self.assertEqual(server.socket.fileno(), -1)
+        self.assertFalse(any(worker.name in {"location-http", "location-tunnel"} for worker in threading.enumerate()))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.cloudflare_tunnel import build_web_location_url, extract_public_url, main, print_qr_code, run_tunnel
+from scripts.cloudflare_tunnel import (
+    TunnelCleanupError,
+    _stop_process,
+    build_web_location_url,
+    extract_public_url,
+    main,
+    print_qr_code,
+    run_tunnel,
+)
 
 
 class TunnelTests(unittest.TestCase):
@@ -36,7 +44,10 @@ class TunnelTests(unittest.TestCase):
             patch("scripts.cloudflare_tunnel.print_qr_code", side_effect=lambda url: order.append("qr")),
             redirect_stdout(io.StringIO()),
         ):
-            queue_type.return_value.get.return_value = "INF | https://quiet-otter.trycloudflare.com |"
+            queue_type.return_value.get.side_effect = [
+                "ERR https://invalid.trycloudflare.com",
+                "INF | https://quiet-otter.trycloudflare.com |",
+            ]
             self.assertEqual(run_tunnel("test", stop_event=stop, on_ready=ready), 0)
         self.assertEqual(order, ["qr", "ready"])
         process.terminate.assert_called_once()
@@ -94,7 +105,7 @@ class TunnelTests(unittest.TestCase):
         process.poll.return_value = None
         with (
             patch("scripts.cloudflare_tunnel.subprocess.Popen", return_value=process),
-            patch("scripts.cloudflare_tunnel.time.monotonic", side_effect=[0, 61]),
+            patch("scripts.cloudflare_tunnel.time.monotonic", side_effect=[0, 61, 61, 61, 61]),
             patch("sys.stderr", new_callable=io.StringIO) as errors,
             redirect_stdout(io.StringIO()),
         ):
@@ -124,6 +135,21 @@ class TunnelTests(unittest.TestCase):
         process.kill.assert_called_once()
         self.assertTrue(process.stdout.closed)
 
+    def test_cleanup_uses_only_remaining_time_and_does_not_close_an_active_reader(self):
+        process, reader = Mock(), Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("cloudflared", 1)
+        reader.is_alive.return_value = True
+        with (
+            patch("scripts.cloudflare_tunnel.time.monotonic", side_effect=[18, 19, 20]),
+            self.assertRaises(TunnelCleanupError),
+        ):
+            _stop_process(process, reader, deadline=20)
+        self.assertEqual([call.kwargs["timeout"] for call in process.wait.call_args_list], [2, 1])
+        process.kill.assert_called_once()
+        reader.join.assert_called_once_with(timeout=0)
+        process.stdout.close.assert_not_called()
+
     def test_extract_url_from_cloudflared_logs(self):
         self.assertEqual(
             extract_public_url("INF | https://quiet-otter.trycloudflare.com |"), "https://quiet-otter.trycloudflare.com"
@@ -132,6 +158,15 @@ class TunnelTests(unittest.TestCase):
             "not ready",
             "http://quiet-otter.trycloudflare.com",
             "https://quiet-otter.trycloudflare.com.evil.example",
+            "https://api.trycloudflare.com/tunnel",
+            "https://www.trycloudflare.com",
+            "https://quiet-otter.trycloudflare.com/path",
+            "https://quiet-otter.trycloudflare.com?",
+            "https://quiet-otter.trycloudflare.com#",
+            "https://quiet-otter.trycloudflare.com:443",
+            "https://user@quiet-otter.trycloudflare.com",
+            "2026-12-06T11:00:00Z ERR https://quiet-otter.trycloudflare.com",
+            "WRN https://quiet-otter.trycloudflare.com",
         ):
             self.assertIsNone(extract_public_url(line))
 

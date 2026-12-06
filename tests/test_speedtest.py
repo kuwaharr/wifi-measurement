@@ -47,6 +47,22 @@ class SpeedtestTests(unittest.TestCase):
         self.assertEqual(result["server"], dict.fromkeys(("id", "name", "location")))
         self.assertIsNone(result["packetLoss"])
 
+    def test_non_object_parents_are_invalid(self):
+        for result, path in (
+            ({"ping": []}, "ping"),
+            ({"download": False}, "download"),
+            ({"upload": {"latency": ""}}, "upload.latency"),
+            ({"server": 0}, "server"),
+        ):
+            with (
+                self.subTest(path=path),
+                patch(
+                    "src.speedtest.subprocess.run", return_value=Mock(stdout=json.dumps(result | {"type": "result"}))
+                ),
+                self.assertRaisesRegex(RuntimeError, path),
+            ):
+                run_speedtest()
+
     def test_external_failures(self):
         cases = [
             (FileNotFoundError(), "not found"),

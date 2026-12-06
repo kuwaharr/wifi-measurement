@@ -10,7 +10,7 @@ One measurement is one successfully completed Speedtest-style test.
 
 Failed attempts do not count as completed measurements and are not included in calculations based on completed measurements. The number of attempts required to obtain each successful measurement is recorded.
 
-Speedtest values are stored using the raw values and units returned by the Ookla Speedtest CLI, without conversion.
+Speedtest values are stored using the raw values and units returned by the Ookla Speedtest CLI, without conversion, except that the Speedtest timestamp is converted to UTC.
 
 Timestamps are stored in UTC.
 

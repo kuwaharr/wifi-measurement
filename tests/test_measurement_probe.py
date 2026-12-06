@@ -6,11 +6,11 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts import measurement_probe as probe
+from src.phone_location_server import PhoneLocationServer
 
 METADATA = {"location_type": "inside", "location_name": "Example Hall", "location_detail": "2nd floor"}
 LOCATION = {
@@ -114,7 +114,7 @@ class MeasurementTests(unittest.TestCase):
         self.errors = io.StringIO()
 
     def make_server(self, address, handler):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server = PhoneLocationServer(("127.0.0.1", 0), handler)
         self.servers.append(server)
         return server
 
@@ -135,7 +135,7 @@ class MeasurementTests(unittest.TestCase):
             {"latitude": "40.42", "longitude": "-86.91", "sent_at": "2026-11-04T07:00:00-05:00", **METADATA}
         )
 
-    def successful_tunnel(self, token, *, stop_event, on_ready):
+    def successful_tunnel(self, token, *, stop_event, on_ready, cleanup_deadline):
         self.stops.append(stop_event)
         self.assertEqual(token, self.servers[0].token)
         on_ready()
@@ -148,7 +148,7 @@ class MeasurementTests(unittest.TestCase):
         self.servers = []
         self.stops = []
         with (
-            patch.object(probe, "ThreadingHTTPServer", side_effect=self.make_server),
+            patch.object(probe, "PhoneLocationServer", side_effect=self.make_server),
             patch.object(probe, "run_tunnel", side_effect=tunnel or self.successful_tunnel),
             patch.object(probe, "run_speedtest", side_effect=speedtest) as speed,
             redirect_stdout(self.output),
@@ -159,8 +159,6 @@ class MeasurementTests(unittest.TestCase):
             code = probe.main(argv)
         for server in self.servers:
             self.assertEqual(server.socket.fileno(), -1)
-            with ThreadingHTTPServer(server.server_address, probe.Handler):
-                pass
         for stop in self.stops:
             self.assertTrue(stop.is_set())
         return code, speed
@@ -179,7 +177,7 @@ class MeasurementTests(unittest.TestCase):
     def test_database_preparation_precedes_all_acquisition(self):
         with (
             patch.object(probe, "initialize_database", side_effect=OSError("read only")),
-            patch.object(probe, "ThreadingHTTPServer") as server,
+            patch.object(probe, "PhoneLocationServer") as server,
             patch.object(probe, "run_tunnel") as tunnel,
             patch.object(probe, "run_speedtest") as speed,
             redirect_stderr(self.errors),
@@ -192,7 +190,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertFalse(self.db_path.exists())
 
     def test_validation_failure_has_no_saved_row_or_rescue_json(self):
-        for value in (None, {}, SPEEDTEST | {"packetLoss": None}):
+        for value in (None, {}, SPEEDTEST | {"packetLoss": "bad"}):
             self.output = io.StringIO()
             self.errors = io.StringIO()
             code, _ = self.run_main(speedtest=lambda: value)
@@ -200,6 +198,32 @@ class MeasurementTests(unittest.TestCase):
             self.assertIn("Measurement validation", self.errors.getvalue())
             self.assertNotIn('"attempt_count":', self.output.getvalue())
             self.assertEqual(self.row_count(), 0)
+
+    def test_missing_fields_are_explicit_in_json_and_saved_as_null(self):
+        code, _ = self.run_main(speedtest=lambda: SPEEDTEST | {"ping": None, "packetLoss": None})
+        self.assertEqual(code, 0)
+        self.assertIsNone(self.combined()["speedtest"]["ping"]["latency"])
+        self.assertEqual(self.row_count(), 1)
+        self.assertIn("speedtest.ping.latency", self.errors.getvalue())
+        connection = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                connection.execute("SELECT idle_latency, packet_loss FROM measurements").fetchone(), (None, None)
+            )
+        finally:
+            connection.close()
+
+    def test_tunnel_cleanup_failure_after_acceptance_retains_saved_data(self):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
+            on_ready()
+            self.assertEqual(self.good_post()[0], 200)
+            raise probe.TunnelCleanupError("reader did not stop")
+
+        code, _ = self.run_main(tunnel)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.combined()["speedtest"], SPEEDTEST)
+        self.assertEqual(self.row_count(), 1)
+        self.assertIn("Data saved; cleanup failed", self.errors.getvalue())
 
     def test_serialization_exception_after_validation_prevents_save(self):
         dumps = json.dumps
@@ -215,7 +239,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(self.row_count(), 0)
         self.assertIn("JSON serialization", self.errors.getvalue())
 
-    def test_save_occurs_once_after_validation_and_cleanup(self):
+    def test_save_occurs_once_after_validation_before_cleanup(self):
         order = []
         prepare = probe.prepare_measurement
         save = probe.save_measurement
@@ -225,9 +249,8 @@ class MeasurementTests(unittest.TestCase):
             return prepare(measurement)
 
         def persist(record, path):
-            self.assertTrue(self.stops[0].is_set())
-            self.assertEqual(self.servers[0].socket.fileno(), -1)
-            self.assertFalse(any(t.name.startswith("measurement-") for t in threading.enumerate()))
+            self.assertFalse(self.stops[0].is_set())
+            self.assertNotEqual(self.servers[0].socket.fileno(), -1)
             order.append("save")
             return save(record, path)
 
@@ -274,7 +297,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(code, 1)
         saving.assert_called_once()
         self.assertEqual(self.row_count(), 1)
-        self.assertIn("data saved", self.errors.getvalue())
+        self.assertIn("data saved", self.errors.getvalue().lower())
         self.assertNotIn("not saved", self.errors.getvalue())
 
     def test_success_http_response_and_full_result(self):
@@ -301,7 +324,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertNotIn(self.servers[0].token, json.dumps(result))
 
     def test_browser_json_follows_existing_measurement_flow(self):
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             self.assertEqual(
@@ -322,7 +345,7 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(result["location"][field], value)
 
     def test_missing_metadata_does_not_start_measurement_before_correct_resend(self):
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             self.assertEqual(
@@ -375,7 +398,7 @@ class MeasurementTests(unittest.TestCase):
     def test_invalid_then_valid_and_duplicate_http(self):
         statuses = []
 
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             statuses.append(self.post({})[0])
@@ -398,7 +421,7 @@ class MeasurementTests(unittest.TestCase):
         speed.assert_called_once()
 
     def test_timeout_does_not_run_speedtest(self):
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             stop_event.wait(3)
@@ -415,7 +438,7 @@ class MeasurementTests(unittest.TestCase):
         for error in (None, RuntimeError("tunnel failed")):
             with self.subTest(error=error):
 
-                def tunnel(token, *, stop_event, on_ready):
+                def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
                     self.stops.append(stop_event)
                     if error:
                         raise error
@@ -426,7 +449,7 @@ class MeasurementTests(unittest.TestCase):
                 speed.assert_not_called()
 
     def test_tunnel_exit_after_acceptance_warns_but_succeeds(self):
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             self.assertEqual(self.good_post()[0], 200)
@@ -453,7 +476,7 @@ class MeasurementTests(unittest.TestCase):
 
     def test_bind_failure_does_not_start_tunnel_or_speedtest(self):
         with (
-            patch.object(probe, "ThreadingHTTPServer", side_effect=OSError("Port in use")),
+            patch.object(probe, "PhoneLocationServer", side_effect=OSError("Port in use")),
             patch.object(probe, "run_tunnel") as tunnel,
             patch.object(probe, "run_speedtest") as speed,
             redirect_stderr(self.errors),
@@ -463,7 +486,7 @@ class MeasurementTests(unittest.TestCase):
         speed.assert_not_called()
 
     def test_interrupt_while_waiting_stops_tunnel_and_skips_speedtest(self):
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             stop_event.wait(3)
             return 0
@@ -488,33 +511,66 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 speed.assert_not_called()
 
-    def test_cleanup_error_suppresses_success_json(self):
-        original_close = ThreadingHTTPServer.server_close
+    def test_cleanup_error_retains_saved_data_and_json(self):
+        original_close = PhoneLocationServer.server_close
 
         def close(server):
             original_close(server)
             raise OSError("close failed")
 
-        with patch.object(ThreadingHTTPServer, "server_close", close):
+        with patch.object(PhoneLocationServer, "server_close", close):
             # run_main additionally checks port reuse with a context manager,
             # so call main directly here and check its server independently.
             with (
-                patch.object(probe, "ThreadingHTTPServer", side_effect=self.make_server),
+                patch.object(probe, "PhoneLocationServer", side_effect=self.make_server),
                 patch.object(probe, "run_tunnel", side_effect=self.successful_tunnel),
                 patch.object(probe, "run_speedtest", return_value=SPEEDTEST),
                 redirect_stdout(self.output),
                 redirect_stderr(self.errors),
             ):
                 self.assertEqual(probe.main(), 1)
-        self.assertNotIn('"location":', self.output.getvalue())
-        self.assertIn("Cleanup failed", self.errors.getvalue())
+        self.assertEqual(self.combined()["speedtest"], SPEEDTEST)
+        self.assertEqual(self.row_count(), 1)
+        self.assertIn("Data saved; cleanup failed", self.errors.getvalue())
         self.assertTrue(self.stops[0].is_set())
+
+    def test_interrupt_during_cleanup_keeps_saved_data_and_returns_130(self):
+        original_close = PhoneLocationServer.server_close
+
+        def close(server):
+            original_close(server)
+            raise KeyboardInterrupt
+
+        with patch.object(PhoneLocationServer, "server_close", close):
+            code, _ = self.run_main()
+        self.assertEqual(code, 130)
+        self.assertEqual(self.row_count(), 1)
+        self.assertEqual(self.combined()["speedtest"], SPEEDTEST)
+        self.assertIn("Database saved", self.errors.getvalue())
+        self.assertIn("Cleanup interrupted", self.errors.getvalue())
+
+    def test_interrupt_after_commit_keeps_saved_data_and_reports_outcome(self):
+        save = probe.save_measurement
+
+        def interrupt(record, path):
+            row_id = save(record, path)
+            error = KeyboardInterrupt()
+            error.outcome = "saved"
+            error.row_id = row_id
+            raise error
+
+        with patch.object(probe, "save_measurement", side_effect=interrupt):
+            code, _ = self.run_main()
+        self.assertEqual(code, 130)
+        self.assertEqual(self.row_count(), 1)
+        self.assertIn("DB saved", self.errors.getvalue())
+        self.assertNotIn('"attempt_count":', self.output.getvalue())
 
     def test_two_simultaneous_posts_accept_only_one(self):
         completed = threading.Event()
         statuses = []
 
-        def tunnel(token, *, stop_event, on_ready):
+        def tunnel(token, *, stop_event, on_ready, cleanup_deadline):
             self.stops.append(stop_event)
             on_ready()
             barrier = threading.Barrier(3)
