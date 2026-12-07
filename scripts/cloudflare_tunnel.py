@@ -19,9 +19,11 @@ DIAGNOSTIC_PUBLIC_URL = re.compile(
     r"(?![\w-]|\.[\w-])(?:[/:?#][^\s|<>\x22\x27]*)?",
     re.IGNORECASE,
 )
+IPV4_CANDIDATE = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+IPV4_IN_CANDIDATE = re.compile(rf"(?<![\w.]){IPV4_CANDIDATE}(?!\w|\.[0-9])")
 IP_CANDIDATE = re.compile(
-    r"(?<![\w:.])(?:(?=[a-f0-9.]*:[a-f0-9.]*:)[a-f0-9:.]*[a-f0-9:]"
-    r"(?:%[\w.~\-]+)?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![\w]|\.[0-9])",
+    rf"(?<![\w.])(?:(?=[a-f0-9.]*:[a-f0-9.]*:)[a-f0-9:.]*[a-f0-9:]"
+    rf"(?:%[\w.~\-]+)?|{IPV4_CANDIDATE})(?!\w|\.[0-9])",
     re.IGNORECASE,
 )
 
@@ -33,13 +35,31 @@ class TunnelCleanupError(RuntimeError):
 def redact_diagnostic(value, token=None):
     """Render a single diagnostic line with sensitive connection details removed."""
 
-    def redact_ip(match):
-        candidate = match.group()
+    def redact_address(candidate):
         try:
             address = ipaddress.ip_address(candidate)
         except ValueError:
-            return candidate
+            return None
         return candidate if address.is_loopback else "[redacted IP]"
+
+    def redact_ip(match):
+        candidate = match.group()
+        redacted = redact_address(candidate)
+        if redacted is not None:
+            return redacted
+        endpoint = candidate.removesuffix(":")
+        punctuation = candidate[len(endpoint):]
+        if punctuation:
+            redacted = redact_address(endpoint)
+            if redacted is not None:
+                return redacted + punctuation
+        host, separator, port = endpoint.rpartition(":")
+        if separator and port.isdecimal():
+            redacted = redact_address(host)
+            if redacted is not None:
+                return f"{redacted}:{port}{punctuation}"
+        # An IPv4 endpoint followed by punctuation can resemble an IPv6 candidate.
+        return IPV4_IN_CANDIDATE.sub(lambda part: redact_address(part.group()) or part.group(), candidate)
 
     detail = DIAGNOSTIC_PUBLIC_URL.sub("[redacted public URL]", str(value))
     if token:

@@ -19,6 +19,23 @@ from scripts.cloudflare_tunnel import (
 
 
 class TunnelTests(unittest.TestCase):
+    def test_redaction_recovers_addresses_next_to_ports_and_delimiters(self):
+        for message, expected in (
+            ("dial tcp 198.41.192.7:7844: i/o timeout", "dial tcp [redacted IP]:7844: i/o timeout"),
+            ("connection to 2001:db8::1: refused", "connection to [redacted IP]: refused"),
+            ("addr:198.51.100.1 ip=198.51.100.2", "addr:[redacted IP] ip=[redacted IP]"),
+            ("addr:[2606:4700:a0::7]:7844:", "addr:[[redacted IP]]:7844:"),
+            ("addr:2001:db8::", "addr:[redacted IP]"),
+            ("connection to ::ffff:192.0.2.1:7844: refused", "connection to [redacted IP]:7844: refused"),
+            ("addr:127.0.0.1:8765: [::1]:8765 ::1:", "addr:127.0.0.1:8765: [::1]:8765 ::1:"),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(redact_diagnostic(message), expected)
+
+    def test_redaction_leaves_non_addresses_unchanged(self):
+        message = "12:00:00 2024-01-01T12:00:00Z aa:bb:cc:dd:ee:ff 2024.12.0 invalid::value 999.1.2.3:42:"
+        self.assertEqual(redact_diagnostic(message), message)
+
     def test_redaction_preserves_loopback_ports_timestamps_and_other_details(self):
         detail = (
             "12:00:00 token=session-secret https://Example.TRYCLOUDFLARE.COM/phone?token=session-secret "
@@ -45,13 +62,13 @@ class TunnelTests(unittest.TestCase):
             queue_type.return_value.get.side_effect = [
                 "ERR early warning",
                 "INF | https://quiet-otter.trycloudflare.com |",
-                "WRN retry https://quiet-otter.trycloudflare.com session-secret 198.51.100.1:7844",
+                "WRN retry https://quiet-otter.trycloudflare.com session-secret 198.51.100.1:7844: timeout",
                 KeyboardInterrupt,
             ]
             self.assertEqual(run_tunnel("session-secret"), 0)
         self.assertEqual(
             errors.getvalue(),
-            "cloudflared: WRN retry [redacted public URL] [redacted token] [redacted IP]:7844\n",
+            "cloudflared: WRN retry [redacted public URL] [redacted token] [redacted IP]:7844: timeout\n",
         )
         self.assertIn("https://quiet-otter.trycloudflare.com/phone-location?token=session-secret", output.getvalue())
 
